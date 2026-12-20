@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+IMAGE_REPO="${IMAGE_REPO:-digitalorganic/ubuntu-python}"
+MAX_OPTIONS="${MAX_OPTIONS:-15}"
+
+SELECTED_VERSION=""
+
+confirm() {
+    local prompt="$1"
+    local reply
+    while true; do
+        read -r -p "$prompt [y/N] " reply || exit 0
+        case "${reply,,}" in
+            y|yes) return 0 ;;
+            n|no|"") return 1 ;;
+            *) echo "Please answer y or n." ;;
+        esac
+    done
+}
+
+choose_version() {
+    local title="$1"
+    local kind="$2"
+    local default="$3"
+    local pyenv_version="${4:-}"
+    local -a versions=()
+
+    case "$kind" in
+        ubuntu) mapfile -t versions < <(./scripts/list-versions.sh ubuntu) ;;
+        pyenv)  mapfile -t versions < <(./scripts/list-versions.sh pyenv) ;;
+        python) mapfile -t versions < <(./scripts/list-versions.sh python "$pyenv_version") ;;
+    esac
+
+    local count="${#versions[@]}"
+    if (( count == 0 )); then
+        echo "Could not find any versions for ${kind}." >&2
+        exit 1
+    fi
+
+    local shown="$count"
+    if (( shown > MAX_OPTIONS )); then
+        shown="$MAX_OPTIONS"
+    fi
+
+    echo
+    echo "Select ${title} version:"
+    local i marker
+    for (( i=0; i<shown; i++ )); do
+        marker=""
+        if [[ "${versions[$i]}" == "$default" ]]; then
+            marker=" (current default)"
+        fi
+        printf '  %2d) %s%s\n' "$((i + 1))" "${versions[$i]}" "$marker"
+    done
+    if (( count > shown )); then
+        echo "  ... and $((count - shown)) more (type a version to choose one not listed)"
+    fi
+
+    local prompt="Enter number or version"
+    if [[ -n "$default" ]]; then
+        prompt="${prompt} [default: ${default}]"
+    fi
+
+    local choice matched
+    while true; do
+        read -r -p "${prompt}: " choice || exit 0
+        choice="${choice:-$default}"
+
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= count )); then
+            SELECTED_VERSION="${versions[$((choice - 1))]}"
+            return
+        fi
+
+        for matched in "${versions[@]}"; do
+            if [[ "$choice" == "$matched" ]]; then
+                SELECTED_VERSION="$matched"
+                return
+            fi
+        done
+
+        if [[ "$kind" == "ubuntu" && "$choice" =~ ^[0-9]{2}\.[0-9]{2}$ ]] \
+            || [[ "$kind" == "pyenv" && "$choice" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || [[ "$kind" == "python" && "$choice" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            SELECTED_VERSION="$choice"
+            return
+        fi
+
+        echo "Invalid selection. Enter a number 1-${count} or a version like ${versions[0]}."
+    done
+}
+
+default_ubuntu="$(cat ubuntu-version.txt 2>/dev/null || ./scripts/latest-version.sh ubuntu)"
+default_pyenv="$(cat pyenv-version.txt 2>/dev/null || ./scripts/latest-version.sh pyenv)"
+default_python="$(cat python-versions.txt 2>/dev/null || ./scripts/latest-version.sh python "$default_pyenv")"
+
+choose_version "Ubuntu" "ubuntu" "$default_ubuntu"
+ubuntu_version="$SELECTED_VERSION"
+
+choose_version "pyenv" "pyenv" "$default_pyenv"
+pyenv_version="$SELECTED_VERSION"
+
+# Refresh the Python default in case a different pyenv version was selected.
+if [[ "$pyenv_version" == "$default_pyenv" ]]; then
+    python_default="$default_python"
+else
+    python_default="$(./scripts/latest-version.sh python "$pyenv_version")"
+fi
+
+choose_version "Python" "python" "$python_default" "$pyenv_version"
+python_version="$SELECTED_VERSION"
+
+tag="$(printf '%s.%s' \
+    "$(printf '%s' "$ubuntu_version" | tr -d '.')" \
+    "$(printf '%s' "$python_version" | tr -d '.')")"
+image="${IMAGE_REPO}:${tag}"
+
+echo
+echo "Selected versions:"
+echo "  Ubuntu: ${ubuntu_version}"
+echo "  pyenv:  ${pyenv_version}"
+echo "  Python: ${python_version}"
+echo "  Tag:    ${tag}"
+echo "  Image:  ${image}"
+echo
+
+if ! confirm "Confirm selected versions and tag?"; then
+    echo "Cancelled."
+    exit 0
+fi
+
+if ! confirm "Build ${image} now?"; then
+    echo "Cancelled."
+    exit 0
+fi
+
+make build \
+    UBUNTU_VERSION="$ubuntu_version" \
+    PYENV_VERSION="$pyenv_version" \
+    PYTHON_VERSION="$python_version" \
+    IMAGE_REPO="$IMAGE_REPO" \
+    TAG="$tag"
+
+echo
+echo "Build complete: ${image}"
+
+if confirm "Push ${image} to Docker Hub?"; then
+    docker push "$image"
+    echo "Push complete: ${image}"
+else
+    echo "Push skipped."
+fi
